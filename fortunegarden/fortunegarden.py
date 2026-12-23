@@ -1424,15 +1424,87 @@ class GardenMenuView(discord.ui.View):
             await self._navigate(interaction, "home")
         self._add_button("Main Menu", back, emoji="🏠", style=discord.ButtonStyle.primary)
 
+    async def make_dynamic_embed(self, member):
+        embed = self.make_embed()
+        lock = self.cog._member_lock(member.guild.id if member.guild else 0, member.id)
+        async with lock:
+            garden = await self.cog._get_garden(self.cog.config.user(member))
+
+        if self.section == "seeds":
+            inventory = garden.get("seed_inventory", {})
+            count_lines = [
+                f"{info['emoji']} **{info['label']}:** {int(inventory.get(key, 0))}"
+                for key, info in SEED_TYPES.items()
+            ]
+            embed.add_field(name="🌱 Seeds Available to Plant", value="\n".join(count_lines), inline=False)
+            if member.guild:
+                fortunes = await self.cog.config.guild(member.guild).fortunes()
+                growing = [
+                    row for row in fortunes.values()
+                    if int(row.get("owner_id", 0)) == member.id
+                    and not row.get("processed")
+                    and not row.get("currency_claimed")
+                ]
+                embed.add_field(name="⌛ Seeds Currently Growing", value=f"**{len(growing)} / 20**", inline=True)
+            embed.add_field(name="How to plant", value="Choose **Plant a Seed** and the dropdown will show each seed type you own, including its current quantity.", inline=False)
+
+        elif self.section == "explore":
+            active = garden.get("expedition")
+            if not active:
+                embed.add_field(
+                    name="🧭 Current Expedition",
+                    value="No expedition is currently underway. Choose one of the destinations below to begin exploring.",
+                    inline=False,
+                )
+            else:
+                mission_key = active.get("mission")
+                mission = EXPEDITIONS.get(mission_key, {})
+                label = mission.get("label", str(mission_key or "Unknown expedition").replace("_", " ").title())
+                try:
+                    started = datetime.fromisoformat(active.get("started_at", ""))
+                    end = datetime.fromisoformat(active.get("end_time", ""))
+                    total_seconds = max(1.0, (end - started).total_seconds())
+                    elapsed = max(0.0, (datetime.utcnow() - started).total_seconds())
+                    remaining = max(0, int((end - datetime.utcnow()).total_seconds()))
+                    percent = 100 if remaining <= 0 else min(99, int((elapsed / total_seconds) * 100))
+                    hours, remainder = divmod(remaining, 3600)
+                    minutes = remainder // 60
+                    remaining_text = "Ready to collect!" if remaining <= 0 else f"{hours}h {minutes}m remaining"
+                    started_text = started.strftime("%d %b %H:%M UTC")
+                except (TypeError, ValueError):
+                    percent = 0
+                    remaining_text = "Progress unavailable — expedition data needs checking."
+                    started_text = "Unknown"
+                filled = max(0, min(10, percent // 10))
+                progress_bar = "▰" * filled + "▱" * (10 - filled)
+                mission_description = mission.get("description", "Your companion is exploring this destination.")
+                embed.add_field(
+                    name=f"🧭 Current Expedition: {label}"[:256],
+                    value=(
+                        f"{mission_description}\n\n"
+                        f"**Progress:** `{progress_bar}` **{percent}%**\n"
+                        f"**Status:** {remaining_text}\n"
+                        f"**Started:** {started_text}"
+                    ),
+                    inline=False,
+                )
+            embed.add_field(
+                name="Available Destinations",
+                value="\n".join(f"🗺️ **{info['label']}** · {info['hours']}h" for info in EXPEDITIONS.values())[:1024],
+                inline=False,
+            )
+        return embed
+
     async def _navigate(self, interaction, section):
         new_view = GardenMenuView(self.cog, self.author_id, section, self.message)
         self.stop()
-        await _defer_component_update(
-            interaction,
-            "garden menu navigation",
-            embed=new_view.make_embed(),
-            view=new_view,
-        )
+        if not await _defer_component_update(interaction, "garden menu navigation"):
+            return
+        try:
+            embed = await new_view.make_dynamic_embed(interaction.user)
+            await interaction.edit_original_response(embed=embed, view=new_view)
+        except discord.HTTPException as exc:
+            log.warning("Could not render FortuneGarden section %s: %s", section, exc)
 
     async def _call(self, interaction, method, *args, _ephemeral=True, **kwargs):
         if not interaction.response.is_done():
@@ -1492,12 +1564,21 @@ class GardenMenuView(discord.ui.View):
         if not options:
             text = "There are no available options for this action yet. Check your inventory or try again later."
             if interaction.response.is_done():
-                await interaction.followup.send(text, ephemeral=True)
+                try:
+                    await interaction.edit_original_response(content=text, embed=None, view=None)
+                except discord.HTTPException:
+                    await interaction.followup.send(text, ephemeral=True)
             else:
                 await interaction.response.send_message(text, ephemeral=True)
             return
         view = GardenSelectionView(self.author_id, options, callback, placeholder)
         embed = discord.Embed(title=title, description=description, color=discord.Color.blurple())
+        if interaction.response.is_done() and getattr(interaction, "message", None) is not None:
+            try:
+                view.message = await interaction.edit_original_response(content=None, embed=embed, view=view)
+                return
+            except discord.HTTPException as exc:
+                log.warning("Could not replace the previous garden selector with the next step: %s", exc)
         if interaction.response.is_done():
             view.message = await interaction.followup.send(embed=embed, view=view, ephemeral=True, wait=True)
         else:
@@ -1507,6 +1588,12 @@ class GardenMenuView(discord.ui.View):
     async def _show_user_select(self, interaction, title, description, callback, placeholder="Choose a server member"):
         view = GardenUserSelectView(self.author_id, callback, placeholder)
         embed = discord.Embed(title=title, description=description, color=discord.Color.blurple())
+        if interaction.response.is_done() and getattr(interaction, "message", None) is not None:
+            try:
+                view.message = await interaction.edit_original_response(content=None, embed=embed, view=view)
+                return
+            except discord.HTTPException as exc:
+                log.warning("Could not replace the previous garden member selector with the next step: %s", exc)
         if interaction.response.is_done():
             view.message = await interaction.followup.send(embed=embed, view=view, ephemeral=True, wait=True)
         else:
@@ -1558,6 +1645,53 @@ class GardenMenuView(discord.ui.View):
             if count:
                 options.append(discord.SelectOption(label=f"{info['label']} ×{count}"[:100], value=f"item:{key}", description="Potion"))
         return options[:25]
+
+    async def _choose_plant_seed(self, interaction):
+        garden = await self.cog._get_garden(self.cog.config.user(interaction.user))
+        inventory = garden.get("seed_inventory", {})
+        count_lines = [
+            f"{info['emoji']} **{info['label']}:** {int(inventory.get(key, 0))}"
+            for key, info in SEED_TYPES.items()
+        ]
+        options = [
+            discord.SelectOption(
+                label=f"{info['emoji']} {info['label']} ×{int(inventory.get(key, 0))}"[:100],
+                value=key,
+                description=f"Plant one {info['label'].lower()} ({int(inventory.get(key, 0))} available)"[:100],
+            )
+            for key, info in SEED_TYPES.items()
+            if int(inventory.get(key, 0)) > 0
+        ]
+        description = (
+            "**Your seed inventory**\n"
+            + "\n".join(count_lines)
+            + "\n\nChoose a seed type to plant one. Only seed types you currently own can be selected."
+        )
+        if not options:
+            message = "You don't have any seeds to plant yet. Keep chatting to discover some!\n\n" + "\n".join(count_lines)
+            if interaction.response.is_done():
+                await interaction.followup.send(message, ephemeral=True)
+            else:
+                await interaction.response.send_message(message, ephemeral=True)
+            return
+
+        async def chosen(select_interaction, seed_type):
+            await self._call(select_interaction, "plantfortune", seed_type)
+            if self.message:
+                try:
+                    refreshed = await self.make_dynamic_embed(select_interaction.user)
+                    await self.message.edit(embed=refreshed, view=self)
+                except discord.HTTPException as exc:
+                    log.debug("Could not refresh the seed inventory after planting: %s", exc)
+
+        await self._show_select(
+            interaction,
+            "🌱 Plant a Seed",
+            description,
+            options,
+            chosen,
+            "Choose a seed from your inventory",
+        )
 
     async def _choose_seed(self, interaction, method, mode="all"):
         options = await self._active_seed_options(interaction, mode=mode)
@@ -1808,8 +1942,7 @@ class GardenMenuView(discord.ui.View):
             self._add_action("Seed Inventory", "fortuneseeds", None, emoji="🌱", style=discord.ButtonStyle.success)
             self._add_action("Full Inventory", "gardeninventory", emoji="🎒")
             self._add_action("Growing Seeds", "listfortunes", emoji="⌛")
-            for key, info in SEED_TYPES.items():
-                self._add_action(f"Plant {info['label']}", "plantfortune", key, emoji=info["emoji"], style=discord.ButtonStyle.success)
+            self._add_button("Plant a Seed", self._choose_plant_seed, emoji="🌱", style=discord.ButtonStyle.success)
             self._add_button("Water Seed", lambda interaction: self._choose_seed(interaction, "waterfortune"), emoji="💧")
             self._add_button("Use Fertilizer", lambda interaction: self._choose_seed(interaction, "fertilizefortune", "fertilize"), emoji="🌿")
             self._add_button("Remove Seed", lambda interaction: self._choose_seed(interaction, "removefortune", "remove"), emoji="🗑️")
@@ -1852,11 +1985,34 @@ class GardenMenuView(discord.ui.View):
 
         elif self.section == "explore":
             self._add_action("Expedition Guide", "gardenexpedition", "list", None, emoji="🧭", style=discord.ButtonStyle.success)
+            async def run_expedition_action(interaction, action, mission=None):
+                if mission is None:
+                    await self._call(interaction, "gardenexpedition", action, None)
+                else:
+                    await self._call(interaction, "gardenexpedition", action, mission)
+                if self.message:
+                    try:
+                        refreshed = await self.make_dynamic_embed(interaction.user)
+                        await self.message.edit(embed=refreshed, view=self)
+                    except discord.HTTPException as exc:
+                        log.debug("Could not refresh expedition progress after %s: %s", action, exc)
+
             for key, info in EXPEDITIONS.items():
                 async def start(interaction, target=key):
-                    await self._call(interaction, "gardenexpedition", "start", target)
+                    await run_expedition_action(interaction, "start", target)
                 self._add_button(f"Start {info['label']}", start, emoji="🗺️")
-            self._add_action("Collect Expedition", "gardenexpedition", "collect", None, emoji="🎁")
+            async def refresh_expedition(interaction):
+                if not await _defer_component_update(interaction, "expedition progress refresh"):
+                    return
+                try:
+                    embed = await self.make_dynamic_embed(interaction.user)
+                    await interaction.edit_original_response(embed=embed, view=self)
+                except discord.HTTPException as exc:
+                    log.warning("Could not refresh expedition progress: %s", exc)
+            self._add_button("Refresh Progress", refresh_expedition, emoji="🔄")
+            async def collect_expedition(interaction):
+                await run_expedition_action(interaction, "collect")
+            self._add_button("Collect Expedition", collect_expedition, emoji="🎁")
             self._add_action("View Biomes", "gardenbiome", "list", None, emoji="🌍")
             self._add_button("Choose Biome", self._choose_biome, emoji="🌍")
             self._add_action("Weather & Moon", "gardenweather", emoji="🌦️")
@@ -1950,18 +2106,22 @@ class FortuneGarden(commands.Cog):
         user_defaults = {
             "seeds": 0,
             "last_earned": None,
-            "opt_out": False,
+            "opt_out": True,
             "garden_data": {},
         }
         self.config.register_user(**user_defaults)
         self.config.register_member(
             seeds=0,
             last_earned=None,
-            opt_out=False,
+            opt_out=True,
         )
-        self.config.register_global(member_migration_version=0)
+        self.config.register_global(
+            member_migration_version=0,
+            seed_opt_out_migration_version=0,
+        )
         self._guild_locks = {}
         self._migration_lock = asyncio.Lock()
+        self._seed_opt_out_migration_lock = asyncio.Lock()
         self._migration_complete = False
         self._member_locks = {}
         self._reset_lock = asyncio.Lock()
@@ -1975,14 +2135,36 @@ class FortuneGarden(commands.Cog):
             return False
         return True
 
+    async def _apply_default_seed_opt_out(self):
+        """Opt existing profiles out once; new profiles default to opted out."""
+        if int(await self.config.seed_opt_out_migration_version()) >= 1:
+            return
+        async with self._seed_opt_out_migration_lock:
+            if int(await self.config.seed_opt_out_migration_version()) >= 1:
+                return
+            users = await self.config.all_users()
+            updated = 0
+            for user_id in users:
+                try:
+                    user_conf = self.config.user_from_id(int(user_id))
+                    await user_conf.opt_out.set(True)
+                    updated += 1
+                except (TypeError, ValueError):
+                    log.warning("Skipping invalid FortuneGarden user ID during opt-out migration: %r", user_id)
+            await self.config.seed_opt_out_migration_version.set(1)
+            log.info("FortuneGarden default seed opt-out migration completed for %s existing profiles.", updated)
+
     async def _migrate_member_data(self):
         if self._migration_complete:
+            await self._apply_default_seed_opt_out()
             return
         async with self._migration_lock:
             if self._migration_complete:
+                await self._apply_default_seed_opt_out()
                 return
             if int(await self.config.member_migration_version()) >= 1:
                 self._migration_complete = True
+                await self._apply_default_seed_opt_out()
                 return
             legacy = await self.config.all_members()
             users = await self.config.all_users()
@@ -2005,15 +2187,14 @@ class FortuneGarden(commands.Cog):
                     continue
                 current_seeds = max(0, int(await user_conf.seeds()))
                 current_last_earned = await user_conf.last_earned()
-                current_opt_out = bool(await user_conf.opt_out())
-                if current_seeds > 0 or current_last_earned or current_opt_out:
+                if current_seeds > 0 or current_last_earned:
                     continue
                 rows = merged_rows.get(user_id, [])
                 if not rows:
                     continue
                 combined = create_garden()
                 last_earned = []
-                opt_out = False
+                opt_out = True
                 has_legacy_data = False
                 history = []
                 for row in rows:
@@ -2070,6 +2251,7 @@ class FortuneGarden(commands.Cog):
                         await user_conf.last_earned.set(last_earned[-1])
                 await user_conf.opt_out.set(opt_out)
             await self.config.member_migration_version.set(1)
+            await self._apply_default_seed_opt_out()
             self._migration_complete = True
             log.info("FortuneGarden migrated legacy per-server member data to global user profiles.")
 
@@ -4353,6 +4535,7 @@ class FortuneGarden(commands.Cog):
         await ctx.send("⚠️ Use `fortunetoggle on`, `fortunetoggle off`, or `fortunetoggle status`.")
 
     async def seedopt(self, ctx, choice: str = None):
+        await self._migrate_member_data()
         member_conf = self.config.user(ctx.author)
         current = await member_conf.opt_out()
         choice = (choice or "help").lower()
@@ -4620,6 +4803,7 @@ class FortuneGarden(commands.Cog):
                     })
 
                 await self.config.member_migration_version.set(1)
+                await self.config.seed_opt_out_migration_version.set(1)
                 self._migration_complete = True
                 self._leaderboard_cache.clear()
                 log.warning(
