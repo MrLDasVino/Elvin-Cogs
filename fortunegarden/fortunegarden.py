@@ -1357,7 +1357,7 @@ class GardenInteractionContext:
 
 class GardenMenuView(discord.ui.View):
     SECTIONS = {
-        "home": ("🌿 FortuneGarden", "Choose a section below to manage your garden. Only the person who opened this menu can use its buttons; they expire after five minutes."),
+        "home": ("🌿 FortuneGarden", "Choose a section from the dropdown below to manage your garden. Only the person who opened this menu can use its controls; they expire after five minutes."),
         "garden": ("🏡 Your Garden", "View your garden, weather, World Tree, birthday rewards and prestige."),
         "seeds": ("🌱 Seeds & Growing", "Plant seeds, check your growing plants, and care for them."),
         "collections": ("📚 Collections & Inventory", "Browse your complete inventory, flowers, achievements, journal and reward history."),
@@ -1378,6 +1378,7 @@ class GardenMenuView(discord.ui.View):
         self.section = section
         self.message = message
         self._button_count = 0
+        self._menu_actions = []
         self._build()
 
     def make_embed(self):
@@ -1387,7 +1388,7 @@ class GardenMenuView(discord.ui.View):
             embed.add_field(name="Getting started", value="Earn seeds by chatting, plant them, and return when they bloom. Your inventory, quests, crafting and shop purchases are all available through dropdowns.", inline=False)
             embed.set_footer(text="Only the person who opened this menu can use it • Expires in 5 minutes")
         else:
-            embed.set_footer(text="Use Back to return to the main garden menu • Buttons expire after 5 minutes")
+            embed.set_footer(text="Use Main Menu to return to the garden menu • Controls expire after 5 minutes")
         return embed
 
     async def interaction_check(self, interaction):
@@ -1406,13 +1407,67 @@ class GardenMenuView(discord.ui.View):
                 pass
 
     def _add_button(self, label, callback, emoji=None, style=discord.ButtonStyle.secondary):
-        row = min(self._button_count // 5, 4)
-        button = discord.ui.Button(label=label[:80], emoji=emoji, style=style, row=row)
+        """Register a menu action for the section's consolidated dropdown."""
+        button = discord.ui.Button(label=label[:80], emoji=emoji, style=style)
+
         async def invoke(interaction):
             await callback(interaction)
+
         button.callback = invoke
-        self.add_item(button)
+        self._menu_actions.append(button)
         self._button_count += 1
+
+    def _finalize_action_dropdown(self, placeholder="Choose an action"):
+        """Render section actions as one select menu instead of many buttons."""
+        if not self._menu_actions:
+            return
+        if len(self._menu_actions) > 25:
+            log.error(
+                "FortuneGarden section %s has %s actions; Discord select menus support at most 25 options.",
+                self.section,
+                len(self._menu_actions),
+            )
+            raise ValueError(
+                f"FortuneGarden section '{self.section}' has more than 25 dropdown actions."
+            )
+
+        options = []
+        callbacks = {}
+        for index, button in enumerate(self._menu_actions):
+            value = f"action_{index}"
+            label = (button.label or "Garden action")[:100]
+            options.append(
+                discord.SelectOption(
+                    label=label,
+                    value=value,
+                    description=f"Select to: {label}"[:100],
+                    emoji=button.emoji,
+                )
+            )
+            callbacks[value] = button.callback
+
+        select = discord.ui.Select(
+            placeholder=placeholder[:150],
+            min_values=1,
+            max_values=1,
+            options=options,
+        )
+
+        async def selected(interaction):
+            action_key = select.values[0]
+            callback = callbacks.get(action_key)
+            if callback is None:
+                if not interaction.response.is_done():
+                    await interaction.response.send_message(
+                        "That garden option is no longer available. Reopen the menu and try again.",
+                        ephemeral=True,
+                    )
+                return
+            await callback(interaction)
+
+        select.callback = selected
+        self.add_item(select)
+        self._menu_actions.clear()
 
     def _add_action(self, label, method, *args, emoji=None, style=discord.ButtonStyle.secondary, **kwargs):
         async def action(interaction):
@@ -1422,7 +1477,15 @@ class GardenMenuView(discord.ui.View):
     def _add_back(self):
         async def back(interaction):
             await self._navigate(interaction, "home")
-        self._add_button("Main Menu", back, emoji="🏠", style=discord.ButtonStyle.primary)
+
+        button = discord.ui.Button(
+            label="Main Menu",
+            emoji="🏠",
+            style=discord.ButtonStyle.primary,
+            row=1,
+        )
+        button.callback = back
+        self.add_item(button)
 
     async def make_dynamic_embed(self, member):
         embed = self.make_embed()
@@ -1657,7 +1720,7 @@ class GardenMenuView(discord.ui.View):
             discord.SelectOption(
                 label=f"{info['emoji']} {info['label']} ×{int(inventory.get(key, 0))}"[:100],
                 value=key,
-                description=f"Plant one {info['label'].lower()} ({int(inventory.get(key, 0))} available)"[:100],
+                description=f"Choose how many to plant ({int(inventory.get(key, 0))} available)"[:100],
             )
             for key, info in SEED_TYPES.items()
             if int(inventory.get(key, 0)) > 0
@@ -1665,7 +1728,7 @@ class GardenMenuView(discord.ui.View):
         description = (
             "**Your seed inventory**\n"
             + "\n".join(count_lines)
-            + "\n\nChoose a seed type to plant one. Only seed types you currently own can be selected."
+            + "\n\nChoose a seed type, then choose how many to plant. Only seed types you currently own can be selected."
         )
         if not options:
             message = "You don't have any seeds to plant yet. Keep chatting to discover some!\n\n" + "\n".join(count_lines)
@@ -1676,21 +1739,61 @@ class GardenMenuView(discord.ui.View):
             return
 
         async def chosen(select_interaction, seed_type):
-            await self._call(select_interaction, "plantfortune", seed_type)
-            if self.message:
-                try:
-                    refreshed = await self.make_dynamic_embed(select_interaction.user)
-                    await self.message.edit(embed=refreshed, view=self)
-                except discord.HTTPException as exc:
-                    log.debug("Could not refresh the seed inventory after planting: %s", exc)
+            latest_garden = await self.cog._get_garden(self.cog.config.user(select_interaction.user))
+            available = int(latest_garden.get("seed_inventory", {}).get(seed_type, 0))
+            guild_data = await self.cog.config.guild(select_interaction.guild).all()
+            pending = sum(
+                1 for info in guild_data.get("fortunes", {}).values()
+                if int(info.get("owner_id", 0)) == select_interaction.user.id and not info.get("processed")
+            )
+            free_slots = max(0, 20 - pending)
+            maximum = min(available, free_slots)
+            if maximum < 1:
+                reason = (
+                    "You already have 20 seeds growing. Let some bloom before planting more."
+                    if free_slots < 1
+                    else "You no longer have any seeds of that variety available. Please reopen the planting menu."
+                )
+                if select_interaction.response.is_done():
+                    await select_interaction.followup.send(reason, ephemeral=True)
+                else:
+                    await select_interaction.response.send_message(reason, ephemeral=True)
+                return
+
+            amount_options = [
+                discord.SelectOption(
+                    label=f"Plant {quantity}",
+                    value=str(quantity),
+                    description=f"Plant {quantity} {SEED_TYPES[seed_type]['label'].lower()} seed(s) at once",
+                )
+                for quantity in range(1, maximum + 1)
+            ]
+
+            async def amount_chosen(amount_interaction, amount):
+                await self._call(amount_interaction, "_plantfortune_batch", seed_type, int(amount))
+                if self.message:
+                    try:
+                        refreshed = await self.make_dynamic_embed(amount_interaction.user)
+                        await self.message.edit(embed=refreshed, view=self)
+                    except discord.HTTPException as exc:
+                        log.debug("Could not refresh the seed inventory after batch planting: %s", exc)
+
+            await self._show_select(
+                select_interaction,
+                f"🌱 Plant {SEED_TYPES[seed_type]['label']} Seeds",
+                f"You own **{available}** of this seed type and have **{free_slots}** growing slots available. Choose how many to plant at once.",
+                amount_options,
+                amount_chosen,
+                "Choose how many seeds to plant",
+            )
 
         await self._show_select(
             interaction,
-            "🌱 Plant a Seed",
-            description,
+            "🌱 Plant Seeds",
+            description + "\n\nAfter choosing a variety, select how many of that seed to plant in one go.",
             options,
             chosen,
-            "Choose a seed from your inventory",
+            "Choose a seed variety",
         )
 
     async def _choose_seed(self, interaction, method, mode="all"):
@@ -1913,6 +2016,7 @@ class GardenMenuView(discord.ui.View):
                     view=self,
                 )
             self._add_button("Close", close, emoji="✖️", style=discord.ButtonStyle.danger)
+            self._finalize_action_dropdown("Choose a FortuneGarden section or close the menu")
             return
 
         if self.section == "garden":
@@ -2049,6 +2153,7 @@ class GardenMenuView(discord.ui.View):
             self._add_action("Garden Leaderboard", "gardenleaderboard", "level", emoji="🏆")
 
         self._add_back()
+        self._finalize_action_dropdown("Choose an action for this section")
 
 
 class FortuneGarden(commands.Cog):
@@ -3185,100 +3290,142 @@ class FortuneGarden(commands.Cog):
         await ctx.send(embed=embed)
 
     async def plantfortune(self, ctx, seed_type: str = "common", *, name: str = None):
+        """Plant one fortune seed. The interactive menu can plant a batch."""
+        return await self._plantfortune_batch(ctx, seed_type, 1, name=name)
+
+    async def _plantfortune_batch(self, ctx, seed_type: str, amount: int = 1, *, name: str = None):
+        """Plant multiple seeds of one variety as a single locked operation."""
         seed_type = (seed_type or "common").lower()
         if seed_type not in SEED_TYPES:
             name = f"{seed_type} {name}".strip() if name else seed_type
             seed_type = "common"
+        try:
+            amount = int(amount)
+        except (TypeError, ValueError):
+            return await ctx.send("Please choose a valid number of seeds to plant.")
+        if amount < 1 or amount > 20:
+            return await ctx.send("You can plant between 1 and 20 seeds at a time.")
         name = name.strip()[:50] if name else None
         guild_lock = self._guild_lock(ctx.guild.id)
         member_lock = self._member_lock(ctx.guild.id, ctx.author.id)
+        planted = []
         async with guild_lock:
             async with member_lock:
                 member_conf = self.config.user(ctx.author)
                 garden = await self._get_garden(member_conf)
-                if garden["seed_inventory"].get(seed_type, 0) < 1:
-                    available = ", ".join(f"{SEED_TYPES[key]['emoji']} {SEED_TYPES[key]['label']}: {value}" for key, value in garden["seed_inventory"].items() if value > 0)
-                    if not available:
-                        return await ctx.send(f"{ctx.author.mention}, you have no fortune seeds! Chat to discover one.")
-                    return await ctx.send(f"You don't have a {SEED_TYPES[seed_type]['label']}. Your inventory: {available}")
+                available_seeds = int(garden.get("seed_inventory", {}).get(seed_type, 0))
+                if available_seeds < amount:
+                    available = ", ".join(
+                        f"{SEED_TYPES[key]['emoji']} {SEED_TYPES[key]['label']}: {int(value)}"
+                        for key, value in garden.get("seed_inventory", {}).items()
+                        if int(value) > 0
+                    ) or "none"
+                    return await ctx.send(
+                        f"You only have **{available_seeds}** {SEED_TYPES[seed_type]['label']} seed(s), "
+                        f"but selected **{amount}**. Your available inventory: {available}."
+                    )
+
                 guild_conf = self.config.guild(ctx.guild)
                 guild_data = await guild_conf.all()
-                pending = sum(1 for info in guild_data.get("fortunes", {}).values() if info.get("owner_id") == ctx.author.id and not info.get("processed"))
-                if pending >= 20:
-                    return await ctx.send("You already have 20 seeds growing. Let some bloom before planting more.")
+                fortunes = guild_data.get("fortunes", {})
+                pending = sum(
+                    1 for info in fortunes.values()
+                    if int(info.get("owner_id", 0)) == ctx.author.id and not info.get("processed")
+                )
+                free_slots = max(0, 20 - pending)
+                if free_slots < amount:
+                    return await ctx.send(
+                        f"You can currently plant **{free_slots}** more seed(s). "
+                        f"You already have **{pending}/20** seeds growing."
+                    )
+
                 min_hours = max(1, int(guild_data.get("min_bloom_hours", 1)))
                 max_hours = max(min_hours, int(guild_data.get("max_bloom_hours", 12)))
-                delay_hours = random.uniform(min_hours, max_hours)
-                if seed_type == "golden":
-                    delay_hours *= 0.85
-                elif seed_type == "moonlight":
-                    delay_hours *= 1.05
-                elif seed_type == "ancient":
-                    delay_hours *= 1.15
                 companion = garden.get("equipped_companion")
-                if companion == "fox":
-                    delay_hours *= 0.95
-                elif companion == "firefly":
-                    delay_hours *= 0.90
-                elif companion == "turtle":
-                    delay_hours *= 0.92
-                weather, moon = weather_and_moon(biome=garden.get("equipped_biome", "meadow"))
-                weather_effect = WEATHER_EFFECTS.get(weather, {})
-                delay_hours *= float(weather_effect.get("growth_multiplier", 1.0))
-                if companion == "koi" and weather in ("Rainy", "Blossom Rain", "Starlit"):
-                    delay_hours *= 0.90
-                if seed_type == "moonlight":
-                    delay_hours *= float(weather_effect.get("moonlight_multiplier", 1.0))
-                if moon == "Full Moon" and seed_type == "moonlight":
-                    delay_hours *= 0.90
-                seen_weather = garden.setdefault("weather_seen", [])
-                if weather not in seen_weather:
-                    seen_weather.append(weather)
-                seen_phases = garden.setdefault("moon_phases_seen", [])
-                if moon not in seen_phases:
-                    seen_phases.append(moon)
+                inventory = garden.setdefault("seed_inventory", {})
                 boosts = garden.setdefault("active_boosts", {})
-                if boosts.pop("moonlight_essence", False):
-                    delay_hours *= 0.95
-                now = datetime.utcnow()
-                bloom_time = now + timedelta(hours=delay_hours)
-                fortunes = guild_data.get("fortunes", {})
-                fid = f"{ctx.guild.id}-{int(now.timestamp() * 1000)}-{random.randint(1000, 9999)}"
-                while fid in fortunes:
-                    fid = f"{ctx.guild.id}-{int(datetime.utcnow().timestamp() * 1000)}-{random.randint(1000, 9999)}"
-                fortunes[fid] = {
-                    "owner_id": ctx.author.id,
-                    "channel_id": ctx.channel.id,
-                    "bloom_time": bloom_time.isoformat(),
-                    "processed": False,
-                    "seed_type": seed_type,
-                    "seed_name": name,
-                    "weather": weather,
-                    "moon_phase": moon,
-                    "festival_key": current_festival_event(now)["key"],
-                    "fertilized": False,
-                    "attempts": 0,
-                }
-                garden["seed_inventory"][seed_type] -= 1
-                garden["total_planted"] = int(garden.get("total_planted", 0)) + 1
-                self._progress_quests(garden, "plant", 1)
-                self._add_xp(garden, 5)
+                weather_seen = garden.setdefault("weather_seen", [])
+                phases_seen = garden.setdefault("moon_phases_seen", [])
+
+                for _ in range(amount):
+                    delay_hours = random.uniform(min_hours, max_hours)
+                    if seed_type == "golden":
+                        delay_hours *= 0.85
+                    elif seed_type == "moonlight":
+                        delay_hours *= 1.05
+                    elif seed_type == "ancient":
+                        delay_hours *= 1.15
+
+                    if companion == "fox":
+                        delay_hours *= 0.95
+                    elif companion == "firefly":
+                        delay_hours *= 0.90
+                    elif companion == "turtle":
+                        delay_hours *= 0.92
+
+                    weather, moon = weather_and_moon(biome=garden.get("equipped_biome", "meadow"))
+                    weather_effect = WEATHER_EFFECTS.get(weather, {})
+                    delay_hours *= float(weather_effect.get("growth_multiplier", 1.0))
+                    if companion == "koi" and weather in ("Rainy", "Blossom Rain", "Starlit"):
+                        delay_hours *= 0.90
+                    if seed_type == "moonlight":
+                        delay_hours *= float(weather_effect.get("moonlight_multiplier", 1.0))
+                    if moon == "Full Moon" and seed_type == "moonlight":
+                        delay_hours *= 0.90
+
+                    if weather not in weather_seen:
+                        weather_seen.append(weather)
+                    if moon not in phases_seen:
+                        phases_seen.append(moon)
+                    if boosts.pop("moonlight_essence", False):
+                        delay_hours *= 0.95
+
+                    now = datetime.utcnow()
+                    bloom_time = now + timedelta(hours=delay_hours)
+                    fid = f"{ctx.guild.id}-{int(now.timestamp() * 1000)}-{random.randint(1000, 9999)}"
+                    while fid in fortunes:
+                        fid = f"{ctx.guild.id}-{int(datetime.utcnow().timestamp() * 1000)}-{random.randint(1000, 9999)}"
+
+                    fortunes[fid] = {
+                        "owner_id": ctx.author.id,
+                        "channel_id": ctx.channel.id,
+                        "bloom_time": bloom_time.isoformat(),
+                        "processed": False,
+                        "seed_type": seed_type,
+                        "seed_name": name,
+                        "weather": weather,
+                        "moon_phase": moon,
+                        "festival_key": current_festival_event(now)["key"],
+                        "fertilized": False,
+                        "attempts": 0,
+                    }
+                    inventory[seed_type] = int(inventory.get(seed_type, 0)) - 1
+                    garden["total_planted"] = int(garden.get("total_planted", 0)) + 1
+                    self._progress_quests(garden, "plant", 1)
+                    self._add_xp(garden, 5)
+
+                    total_minutes = max(1, int(delay_hours * 60))
+                    hours, minutes = divmod(total_minutes, 60)
+                    duration = f"{hours}h {minutes}m" if hours else f"{minutes}m"
+                    planted.append((fid, duration))
+
                 achievements = self._check_achievements(garden)
                 await self._save_garden(member_conf, garden)
                 await guild_conf.fortunes.set(fortunes)
-                remaining = garden["seed_inventory"][seed_type]
-                seed_total = garden["seeds"]
-        hours = int(delay_hours)
-        minutes = int((delay_hours - hours) * 60)
-        duration = f"{hours}h {minutes}m" if minutes else f"{hours}h"
+                remaining = int(inventory.get(seed_type, 0))
+                seed_total = int(garden.get("seeds", sum(int(v) for v in inventory.values())))
+
+        planted_lines = [f"`{fid}` — blooms in approximately **{duration}**" for fid, duration in planted]
         embed = discord.Embed(
-            title="🌱 Seed Planted",
-            description=f"{ctx.author.mention}, your **{SEED_TYPES[seed_type]['label']}** will bloom in approximately **{duration}**.",
+            title="🌱 Seeds Planted" if amount > 1 else "🌱 Seed Planted",
+            description=(
+                f"{ctx.author.mention}, **{amount} {SEED_TYPES[seed_type]['label']} seed(s)** "
+                f"planted successfully.\n\n" + "\n".join(planted_lines)
+            ),
             color=discord.Color.random(),
         )
         if name:
             embed.add_field(name="Plant Name", value=discord.utils.escape_markdown(name), inline=False)
-        embed.add_field(name="Seed ID", value=fid, inline=True)
         embed.add_field(name="Seeds Left", value=str(seed_total), inline=True)
         embed.add_field(name="This Seed Type Left", value=str(remaining), inline=True)
         if achievements:
